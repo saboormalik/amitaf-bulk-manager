@@ -1,20 +1,24 @@
 from celery_app import app
-from config import mongodb, s3_client, S3_BUCKET
+from config import get_db_connection, release_db_connection, s3_client, S3_BUCKET
 from services.shopify_service import ShopifyService
 from services.import_service import ImportService
-from bson import ObjectId
 from datetime import datetime
 import logging
+import json
 
 logger = logging.getLogger(__name__)
 
 @app.task(bind=True, name='tasks.import_products')
 def import_products(self, job_id: str, shop: str, access_token: str, file_key: str, params: dict):
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         self.update_state(state='PROGRESS', meta={'status': 'Downloading import file'})
         
@@ -55,19 +59,16 @@ def import_products(self, job_id: str, shop: str, access_token: str, file_key: s
                     errors.append(f"Row {index + 2}: {str(e)}")
                     error_count += 1
                     
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'completed',
-                    'completed_at': datetime.utcnow(),
-                    'total_records': total_rows,
-                    'success_count': success_count,
-                    'error_count': error_count,
-                    'errors': errors[:100]
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+               total_items = %s, processed_items = %s, failed_items = %s, 
+               metadata = %s WHERE id = %s""",
+            ('completed', total_rows, success_count, error_count, 
+             json.dumps({'errors': errors[:100]}), job_id)
         )
+        conn.commit()
+        cur.close()
         
         return {
             'status': 'completed',
@@ -78,25 +79,28 @@ def import_products(self, job_id: str, shop: str, access_token: str, file_key: s
         
     except Exception as e:
         logger.error(f"Import products failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.import_customers')
 def import_customers(self, job_id: str, shop: str, access_token: str, file_key: str, params: dict):
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         self.update_state(state='PROGRESS', meta={'status': 'Downloading import file'})
         
@@ -137,19 +141,16 @@ def import_customers(self, job_id: str, shop: str, access_token: str, file_key: 
                     errors.append(f"Row {index + 2}: {str(e)}")
                     error_count += 1
                     
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'completed',
-                    'completed_at': datetime.utcnow(),
-                    'total_records': total_rows,
-                    'success_count': success_count,
-                    'error_count': error_count,
-                    'errors': errors[:100]
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+               total_items = %s, processed_items = %s, failed_items = %s, 
+               metadata = %s WHERE id = %s""",
+            ('completed', total_rows, success_count, error_count, 
+             json.dumps({'errors': errors[:100]}), job_id)
         )
+        conn.commit()
+        cur.close()
         
         return {
             'status': 'completed',
@@ -160,14 +161,13 @@ def import_customers(self, job_id: str, shop: str, access_token: str, file_key: 
         
     except Exception as e:
         logger.error(f"Import customers failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
