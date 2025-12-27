@@ -1,10 +1,10 @@
 from celery_app import app
-from config import mongodb, s3_client, S3_BUCKET
+from config import get_db_connection, release_db_connection, s3_client, S3_BUCKET
 from services.entity_service import EntityService
 from services.file_processor import FileProcessor
-from bson import ObjectId
 from datetime import datetime
 import logging
+import json
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +31,15 @@ ENTITY_METHODS = {
 @app.task(bind=True, name='tasks.export_entity')
 def export_entity(self, job_id: str, shop: str, access_token: str, entity: str, params: dict, filters: dict, format_type: str = 'csv'):
     """Universal export task for all entities"""
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         if entity not in ENTITY_METHODS:
             raise ValueError(f"Unsupported entity: {entity}")
@@ -92,45 +96,44 @@ def export_entity(self, job_id: str, shop: str, access_token: str, entity: str, 
                 ExpiresIn=86400
             )
             
-            mongodb.jobs.update_one(
-                {'_id': ObjectId(job_id)},
-                {
-                    '$set': {
-                        'status': 'completed',
-                        'completed_at': datetime.utcnow(),
-                        'file_key': s3_key,
-                        'file_url': file_url,
-                        'filename': filename,
-                        'total_records': len(data),
-                        'progress': 100
-                    }
-                }
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+                   file_url = %s, total_items = %s, progress = %s, metadata = %s 
+                   WHERE id = %s""",
+                ('completed', file_url, len(data), 100,
+                 json.dumps({'file_key': s3_key, 'filename': filename}), job_id)
             )
+            conn.commit()
+            cur.close()
             
         return {'status': 'completed', 'file_url': file_url, 'total_records': len(data)}
         
     except Exception as e:
         logger.error(f"Export {entity} failed: {str(e)}", exc_info=True)
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.import_entity')
 def import_entity(self, job_id: str, shop: str, access_token: str, entity: str, file_key: str, params: dict, command_mode: str = 'UPDATE'):
     """Universal import task for all entities"""
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         self.update_state(state='PROGRESS', meta={'status': 'Downloading file'})
         
@@ -198,45 +201,33 @@ def import_entity(self, job_id: str, shop: str, access_token: str, entity: str, 
                             'errors': error_count
                         })
                         
-                        mongodb.jobs.update_one(
-                            {'_id': ObjectId(job_id)},
-                            {
-                                '$set': {
-                                    'progress': progress,
-                                    'processed_records': index + 1,
-                                    'success_count': success_count,
-                                    'error_count': error_count
-                                }
-                            }
+                        cur = conn.cursor()
+                        cur.execute(
+                            """UPDATE jobs SET progress = %s, processed_items = %s, 
+                               failed_items = %s WHERE id = %s""",
+                            (progress, success_count, error_count, job_id)
                         )
+                        conn.commit()
+                        cur.close()
                     
                 except Exception as row_error:
                     error_count += 1
                     error_msg = f"Row {index + 2}: {str(row_error)}"
                     errors.append(error_msg)
                     logger.error(error_msg)
-                    
-                    if len(errors) <= 100:
-                        mongodb.jobs.update_one(
-                            {'_id': ObjectId(job_id)},
-                            {'$push': {'errors': error_msg}}
-                        )
         
         status = 'completed' if error_count == 0 else 'completed_with_errors'
         
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': status,
-                    'completed_at': datetime.utcnow(),
-                    'total_records': total_rows,
-                    'success_count': success_count,
-                    'error_count': error_count,
-                    'progress': 100
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+               total_items = %s, processed_items = %s, failed_items = %s, 
+               progress = %s, metadata = %s WHERE id = %s""",
+            (status, total_rows, success_count, error_count, 100,
+             json.dumps({'error_messages': errors[:100]}), job_id)
         )
+        conn.commit()
+        cur.close()
         
         return {
             'status': status,
@@ -248,26 +239,29 @@ def import_entity(self, job_id: str, shop: str, access_token: str, entity: str, 
         
     except Exception as e:
         logger.error(f"Import {entity} failed: {str(e)}", exc_info=True)
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.generate_template')
 def generate_template(self, job_id: str, shop: str, access_token: str, entity: str, format_type: str = 'csv'):
     """Generate empty template for entity"""
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         templates = {
             'products': [
@@ -333,43 +327,43 @@ def generate_template(self, job_id: str, shop: str, access_token: str, entity: s
             ExpiresIn=86400
         )
         
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'completed',
-                    'completed_at': datetime.utcnow(),
-                    'file_key': s3_key,
-                    'file_url': file_url,
-                    'filename': filename
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+               file_url = %s, metadata = %s WHERE id = %s""",
+            ('completed', file_url, 
+             json.dumps({'file_key': s3_key, 'filename': filename}), job_id)
         )
+        conn.commit()
+        cur.close()
         
         return {'status': 'completed', 'file_url': file_url}
         
     except Exception as e:
         logger.error(f"Template generation failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.export_multi_entity')
 def export_multi_entity(self, job_id: str, shop: str, access_token: str, entities: list, params: dict, format_type: str = 'xlsx'):
     """Export multiple entities to single Excel file with multiple sheets"""
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         if format_type != 'xlsx':
             raise ValueError("Multi-entity export only supports Excel format")
@@ -411,32 +405,27 @@ def export_multi_entity(self, job_id: str, shop: str, access_token: str, entitie
         
         total_records = sum(len(data) for data in sheets_data.values())
         
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'completed',
-                    'completed_at': datetime.utcnow(),
-                    'file_key': s3_key,
-                    'file_url': file_url,
-                    'filename': filename,
-                    'total_records': total_records
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+               file_url = %s, total_items = %s, metadata = %s WHERE id = %s""",
+            ('completed', file_url, total_records,
+             json.dumps({'file_key': s3_key, 'filename': filename}), job_id)
         )
+        conn.commit()
+        cur.close()
         
         return {'status': 'completed', 'file_url': file_url}
         
     except Exception as e:
         logger.error(f"Multi-entity export failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
