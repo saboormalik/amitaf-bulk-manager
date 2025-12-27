@@ -1,8 +1,7 @@
 from celery_app import app
-from config import mongodb, s3_client, S3_BUCKET
+from config import get_db_connection, release_db_connection, s3_client, S3_BUCKET
 from services.shopify_service import ShopifyService
 from services.export_service import ExportService
-from bson import ObjectId
 from datetime import datetime
 import logging
 
@@ -10,11 +9,15 @@ logger = logging.getLogger(__name__)
 
 @app.task(bind=True, name='tasks.export_products')
 def export_products(self, job_id: str, shop: str, access_token: str, params: dict):
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         with ShopifyService(shop, access_token) as shopify_service:
             self.update_state(state='PROGRESS', meta={'status': 'Fetching products from Shopify'})
@@ -41,43 +44,43 @@ def export_products(self, job_id: str, shop: str, access_token: str, params: dic
                 ExpiresIn=86400
             )
             
-            mongodb.jobs.update_one(
-                {'_id': ObjectId(job_id)},
-                {
-                    '$set': {
-                        'status': 'completed',
-                        'completed_at': datetime.utcnow(),
-                        'file_key': s3_key,
-                        'file_url': file_url,
-                        'filename': filename,
-                        'total_records': len(products)
-                    }
-                }
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+                   file_url = %s, total_items = %s, metadata = %s 
+                   WHERE id = %s""",
+                ('completed', file_url, len(products), 
+                 '{"file_key": "' + s3_key + '", "filename": "' + filename + '"}', job_id)
             )
+            conn.commit()
+            cur.close()
             
         return {'status': 'completed', 'file_url': file_url}
         
     except Exception as e:
         logger.error(f"Export products failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.export_customers')
 def export_customers(self, job_id: str, shop: str, access_token: str, params: dict):
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         with ShopifyService(shop, access_token) as shopify_service:
             self.update_state(state='PROGRESS', meta={'status': 'Fetching customers from Shopify'})
@@ -104,43 +107,43 @@ def export_customers(self, job_id: str, shop: str, access_token: str, params: di
                 ExpiresIn=86400
             )
             
-            mongodb.jobs.update_one(
-                {'_id': ObjectId(job_id)},
-                {
-                    '$set': {
-                        'status': 'completed',
-                        'completed_at': datetime.utcnow(),
-                        'file_key': s3_key,
-                        'file_url': file_url,
-                        'filename': filename,
-                        'total_records': len(customers)
-                    }
-                }
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+                   file_url = %s, total_items = %s, metadata = %s 
+                   WHERE id = %s""",
+                ('completed', file_url, len(customers), 
+                 '{"file_key": "' + s3_key + '", "filename": "' + filename + '"}', job_id)
             )
+            conn.commit()
+            cur.close()
             
         return {'status': 'completed', 'file_url': file_url}
         
     except Exception as e:
         logger.error(f"Export customers failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
 
 @app.task(bind=True, name='tasks.export_orders')
 def export_orders(self, job_id: str, shop: str, access_token: str, params: dict):
+    conn = get_db_connection()
     try:
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {'$set': {'status': 'processing', 'started_at': datetime.utcnow()}}
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('processing', job_id)
         )
+        conn.commit()
+        cur.close()
         
         with ShopifyService(shop, access_token) as shopify_service:
             self.update_state(state='PROGRESS', meta={'status': 'Fetching orders from Shopify'})
@@ -167,32 +170,28 @@ def export_orders(self, job_id: str, shop: str, access_token: str, params: dict)
                 ExpiresIn=86400
             )
             
-            mongodb.jobs.update_one(
-                {'_id': ObjectId(job_id)},
-                {
-                    '$set': {
-                        'status': 'completed',
-                        'completed_at': datetime.utcnow(),
-                        'file_key': s3_key,
-                        'file_url': file_url,
-                        'filename': filename,
-                        'total_records': len(orders)
-                    }
-                }
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE jobs SET status = %s, completed_at = CURRENT_TIMESTAMP, 
+                   file_url = %s, total_items = %s, metadata = %s 
+                   WHERE id = %s""",
+                ('completed', file_url, len(orders), 
+                 '{"file_key": "' + s3_key + '", "filename": "' + filename + '"}', job_id)
             )
+            conn.commit()
+            cur.close()
             
         return {'status': 'completed', 'file_url': file_url}
         
     except Exception as e:
         logger.error(f"Export orders failed: {str(e)}")
-        mongodb.jobs.update_one(
-            {'_id': ObjectId(job_id)},
-            {
-                '$set': {
-                    'status': 'failed',
-                    'error': str(e),
-                    'failed_at': datetime.utcnow()
-                }
-            }
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE jobs SET status = %s, error_message = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            ('failed', str(e), job_id)
         )
+        conn.commit()
+        cur.close()
         raise
+    finally:
+        release_db_connection(conn)
